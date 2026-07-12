@@ -1,0 +1,4 @@
+# Regenerable data artifacts - not versioned to keep the repo small.
+# Rerun sp500_1pct_predictor.py to recreate these.
+sp500_data_cache.csv
+backtest_results_*.csv
