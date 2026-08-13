@@ -62,7 +62,8 @@ def download_data(years=LOOKBACK_YEARS, cache_path=CACHE_PATH):
             if fresh_enough and covers_range:
                 return cached
 
-    df = yf.download("^GSPC", start=start.date(), end=end.date(), auto_adjust=True, progress=False)
+    # yfinance's `end` is exclusive, so pass tomorrow's date to include today's own close.
+    df = yf.download("^GSPC", start=start.date(), end=(end + pd.Timedelta(days=1)).date(), auto_adjust=True, progress=False)
     if df.empty:
         raise RuntimeError("No data returned from Yahoo Finance for ^GSPC")
     if isinstance(df.columns, pd.MultiIndex):
