@@ -2,7 +2,7 @@
 
 Predicts, using only information available at today's market close, two things about **tomorrow's** S&P 500 (`^GSPC`) session:
 
-1. **Magnitude** — will the close-to-close move be **≥1% in either direction**?
+1. **Magnitude** — will the close-to-close move be **≥3% in either direction**?
 2. **Direction** — will the close-to-close move be **positive (up)**?
 
 Both are backtested walk-forward over ~40 years of daily data (1985-2026) pulled from Yahoo Finance, with no look-ahead bias.
@@ -13,7 +13,7 @@ Both are backtested walk-forward over ~40 years of daily data (1985-2026) pulled
 |---|---|
 | `sp500_1pct_predictor.py` | Main script: downloads data, builds features, backtests both targets, prints today's live prediction |
 | `sp500_data_cache.csv` | Cached OHLCV download (auto-refreshed when >4 days stale) so reruns skip the network fetch |
-| `backtest_results_target_bigmove_{logreg,rf}.csv` | Per-day out-of-sample predictions for the 1%-move target, one row per trading day 1990-2026 |
+| `backtest_results_target_bigmove_{logreg,rf}.csv` | Per-day out-of-sample predictions for the 3%-move target, one row per trading day 1990-2026 |
 | `backtest_results_target_dir_{logreg,rf}.csv` | Same, for the up/down direction target |
 
 ## How it works
@@ -26,7 +26,7 @@ Both are backtested walk-forward over ~40 years of daily data (1985-2026) pulled
 `ret_1/2/5/10` (past returns), `vol_5/10/20` (rolling return volatility), `range_pct` (high-low range), `gap_pct` (overnight gap), `dist_sma20/50` (distance from moving averages), `rsi_14`, `vol_chg` (volume change).
 
 ### Targets (both describe day T+1, predicted using only day-T information)
-- `target_bigmove` = 1 if `|return on T+1| >= 1%` else 0
+- `target_bigmove` = 1 if `|return on T+1| >= 3%` else 0
 - `target_dir` = 1 if `return on T+1 > 0` else 0
 
 ### Models
@@ -35,19 +35,15 @@ Two classifiers trained per target: `LogisticRegression(class_weight='balanced')
 ### Backtest methodology
 Walk-forward / expanding window: refit every 63 trading days (~1 quarter) using only data available up to that point, predict the next quarter, then roll forward. No shuffling, no future information ever enters a training window. This is the same discipline used in [sp500_1pct_predictor.py](sp500_1pct_predictor.py)'s `walk_forward_backtest()`.
 
-## Backtested results (1990-09 to 2026-07, ~9,000 predictions)
+## Backtested results
 
-| Target | Model | Accuracy | Baseline (naive) | ROC AUC |
-|---|---|---|---|---|
-| 1%+ move | Logistic Regression | 70.2% | 74.4% ("always no move") | 0.747 |
-| 1%+ move | Random Forest | 71.3% | 74.4% | 0.754 |
-| Up/down direction | Logistic Regression | 51.3% | 53.7% ("always up") | 0.517 |
-| Up/down direction | Random Forest | 51.0% | 53.7% | 0.518 |
+The previous published table describes the original 1% target and is not valid for this 3% configuration. Rerun `sp500_1pct_predictor.py` to generate fresh walk-forward metrics and detailed CSV files.
 
-### Reading these numbers honestly
+### Reading the 3% model honestly
 
-- **The magnitude model has real skill.** Its raw accuracy is technically below the naive baseline (because ~1% days are a minority class and accuracy rewards guessing the majority), but AUC ~0.75 and ~64% recall on the minority class show it's genuinely picking up on volatility clustering — big-move days cluster in time and that's learnable from recent realized volatility, RSI, and distance from moving averages.
-- **The direction model has no real skill.** AUC ~0.52 is barely different from 0.50 (pure noise), and its accuracy doesn't beat simply always guessing "up" (the S&P's long-run positive drift). This matches efficient-market theory: daily direction of a major index is close to a random walk, and no legitimate model built on public daily technical features should be expected to substantially beat that. **Do not treat the direction output as a trading signal.**
+- The magnitude target is now `|next-day return| >= 3%`; the existing 1% performance metrics, baseline rates, and recall figures should not be reused.
+- The 3% event is rarer, so overall accuracy may look high simply because the model predicts no 3% move frequently. Compare against the majority-class baseline and inspect precision, recall, F1, and ROC AUC.
+- **The direction model has no real skill.** AUC near 0.52 is barely different from 0.50 (pure noise), and accuracy should be compared against always predicting up. **Do not treat the direction output as a trading signal.**
 - If you ever see a daily-direction model claiming >80-90% out-of-sample accuracy, treat it as a red flag for data leakage or an evaluation bug, not a discovered edge.
 
 ## Running it

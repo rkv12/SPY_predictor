@@ -1,9 +1,9 @@
 """
-S&P 500 next-day predictor: magnitude ("1% move") and direction (up/down).
+S&P 500 next-day predictor: magnitude ("3% move") and direction (up/down).
 
 Two independent binary targets, both defined using only information
 available at the close of day T to predict day T+1:
-  - target_bigmove: |next day's close-to-close return| >= 1%
+  - target_bigmove: |next day's close-to-close return| >= 3%
   - target_dir    : next day's close-to-close return > 0
 
 Both are backtested walk-forward (expanding window, no look-ahead) over
@@ -30,7 +30,7 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score
 
-THRESHOLD = 0.01          # 1% move
+THRESHOLD = 0.03          # 3% move
 LOOKBACK_YEARS = 40
 MIN_TRAIN_DAYS = 252 * 5  # need 5y of history before first prediction
 STEP = 63                 # refit quarterly (~63 trading days) instead of daily, for speed
@@ -51,23 +51,34 @@ def download_data(years=LOOKBACK_YEARS, cache_path=CACHE_PATH):
     end = pd.Timestamp.today().normalize()
     start = end - pd.DateOffset(years=years + 1)  # +1 buffer for feature warmup
 
+    cached = None
     if os.path.exists(cache_path):
         try:
             cached = pd.read_csv(cache_path, index_col=0, parse_dates=True)
         except Exception:
             cached = None
-        if cached is not None and not cached.empty:
-            fresh_enough = (end - cached.index.max()).days <= CACHE_MAX_AGE_DAYS
-            covers_range = cached.index.min() <= start
-            if fresh_enough and covers_range:
-                return cached
+        if cached is not None and (cached.empty or cached.index.min() > start):
+            cached = None  # doesn't cover the needed range -> full download
 
-    # yfinance's `end` is exclusive, so pass tomorrow's date to include today's own close.
-    df = yf.download("^GSPC", start=start.date(), end=(end + pd.Timedelta(days=1)).date(), auto_adjust=True, progress=False)
-    if df.empty:
-        raise RuntimeError("No data returned from Yahoo Finance for ^GSPC")
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
+    def _fetch(s):
+        # yfinance's `end` is exclusive, so pass tomorrow's date to include today's own close.
+        d = yf.download("^GSPC", start=s.date(), end=(end + pd.Timedelta(days=1)).date(),
+                        auto_adjust=True, progress=False)
+        if isinstance(d.columns, pd.MultiIndex):
+            d.columns = d.columns.get_level_values(0)
+        return d
+
+    if cached is not None:
+        # Delta update: re-fetch from the last cached day (it may have been a partial
+        # session) and append only the new rows; newer data overrides the old row.
+        new = _fetch(cached.index.max())
+        if new.empty:
+            return cached  # nothing new (weekend/holiday) or fetch failed -> use cache
+        df = pd.concat([cached[cached.index < new.index.min()], new])
+    else:
+        df = _fetch(start)
+        if df.empty:
+            raise RuntimeError("No data returned from Yahoo Finance for ^GSPC")
     df.to_csv(cache_path)
     return df
 
@@ -222,7 +233,7 @@ def evaluate(results, label, positive_meaning, negative_meaning):
 TASKS = {
     "target_bigmove": dict(
         label=f"|next-day return| >= {THRESHOLD:.0%}",
-        positive_meaning="1%+ move", negative_meaning="no 1% move",
+        positive_meaning="3%+ move", negative_meaning="no 3% move",
     ),
     "target_dir": dict(
         label="next-day return > 0 (up)",
