@@ -46,7 +46,10 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE_PATH = os.path.join(_HERE, "sp500_data_cache.csv")
 VIX_CACHE_PATH = os.path.join(_HERE, "vix_data_cache.csv")
 TUNE_HOLDOUT_FRAC = 0.25  # last 25% of each training window picks the alert threshold
-TUNED_TARGETS = ("target_bigmove",)  # rare target: tune threshold; direction is ~50/50 so 0.5 is fine
+TUNED_TARGETS = ("target_bigmove",)
+HEALTH_RECENT_DAYS = 252      # "recent" window for the model-health check (~12 months)
+HEALTH_REFERENCE_DAYS = 2520  # compared with the ~10 years before it
+HEALTH_MIN_COUNT = 3          # fewer events/alerts than this in the recent window is too few to judge  # rare target: tune threshold; direction is ~50/50 so 0.5 is fine
 CACHE_MAX_AGE_DAYS = 4    # covers weekends/holidays; re-downloads once the cache is truly stale
 
 
@@ -272,6 +275,54 @@ def evaluate(results, label, positive_meaning, negative_meaning):
           f"{accuracy_score(y_true, majority_pred):.3%}")
 
 
+def _alert_stats(results):
+    events = int(results["actual"].sum())
+    alerts = int(results["predicted"].sum())
+    hits = int(((results["actual"] == 1) & (results["predicted"] == 1)).sum())
+    return dict(
+        events=events, alerts=alerts, hits=hits,
+        precision=hits / alerts if alerts else float("nan"),
+        recall=hits / events if events else float("nan"),
+    )
+
+
+def model_health(results):
+    """Compare the last ~12 months of out-of-sample alerts with the ~10 years before.
+
+    Returns (status, reason, recent_stats, reference_stats). status is "OK" or "CHECK".
+    CHECK means precision or recall fell below half its reference level, judged only
+    when the recent window has at least HEALTH_MIN_COUNT alerts / events.
+    """
+    recent = results.iloc[-HEALTH_RECENT_DAYS:]
+    reference = results.iloc[-(HEALTH_RECENT_DAYS + HEALTH_REFERENCE_DAYS):-HEALTH_RECENT_DAYS]
+    r, ref = _alert_stats(recent), _alert_stats(reference)
+
+    problems = []
+    if r["alerts"] >= HEALTH_MIN_COUNT and r["precision"] < 0.5 * ref["precision"]:
+        problems.append(f"only {r['hits']} of {r['alerts']} alerts were right "
+                        f"({r['precision']:.0%} vs {ref['precision']:.0%} before)")
+    if r["events"] >= HEALTH_MIN_COUNT and r["recall"] < 0.5 * ref["recall"]:
+        problems.append(f"caught only {r['hits']} of {r['events']} 3% moves "
+                        f"({r['recall']:.0%} vs {ref['recall']:.0%} before)")
+    if problems:
+        return "CHECK", "; ".join(problems), r, ref
+    if r["alerts"] < HEALTH_MIN_COUNT and r["events"] < HEALTH_MIN_COUNT:
+        return "OK", "too few alerts and 3% moves in the last 12 months to judge", r, ref
+    return "OK", "precision and recall within range of the previous 10 years", r, ref
+
+
+def print_model_health(results, model_name):
+    status, reason, r, ref = model_health(results)
+    start, end = results.index[-HEALTH_RECENT_DAYS].date(), results.index[-1].date()
+    print(f"\n=== Model health: 3% target, {model_name} (last {HEALTH_RECENT_DAYS} trading days vs the "
+          f"{HEALTH_REFERENCE_DAYS // 252} years before) ===")
+    print(f"Recent window             : {start} -> {end}")
+    for label, st in (("Last 12 months", r), ("Previous 10 years", ref)):
+        print(f"{label:26s}: 3%+ moves {st['events']}, alerts {st['alerts']}, correct alerts {st['hits']} "
+              f"(precision {st['precision']:.0%}, recall {st['recall']:.0%})")
+    print(f"MODEL HEALTH: {status} - {reason}")
+
+
 TASKS = {
     "target_bigmove": dict(
         label=f"|next-day return| >= {THRESHOLD:.0%}",
@@ -299,6 +350,8 @@ def main():
         print(f"\n{'#' * 70}\nTARGET: {meta['label']}\n{'#' * 70}")
         for model_name in ("logreg", "rf"):
             results = walk_forward_backtest(labeled, target_col, model_name=model_name)
+            if target_col == "target_bigmove" and model_name == "logreg":
+                health_results = results
             evaluate(
                 results,
                 label=f"Walk-forward backtest ({model_name}), predicting {meta['label']}",
@@ -308,6 +361,8 @@ def main():
             out_path = f"backtest_results_{target_col}_{model_name}.csv"
             results.to_csv(out_path)
             print(f"Saved detailed predictions to {out_path}")
+
+    print_model_health(health_results, "logreg")
 
     if live_row is not None:
         as_of = live_row.index[0].date()

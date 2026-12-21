@@ -76,6 +76,17 @@ The trade-off: far fewer false alarms, but about half of 3% days now go unflagge
 - The direction model has no demonstrated reliable edge. AUC near 0.50 means it is close to guessing.
 - A daily-direction claim above 80–90% should be treated as suspicious because it is likely data leakage or an evaluation bug.
 
+## Model health check
+
+After the backtests, the script compares the 3% LogReg model's last 12 months of out-of-sample alerts with the 10 years before, and prints a line starting `MODEL HEALTH:`.
+
+- `CHECK` means alert precision or recall fell below half its 10-year level. It is only judged when the last 12 months had at least 3 alerts or 3 big moves; fewer is too few to judge.
+- A `CHECK` is a prompt for a human to look at what changed. The program does not retrain differently or change itself.
+
+### Tested and not adopted: recency-weighted training
+
+Weighting recent years more heavily (exponential decay, half-lives of 3, 5, 10 and 20 years) did not beat equal weights. F1 since 2015 fell from 0.424 (equal) to 0.403 (20 years), 0.400 (10), 0.371 (5) and 0.354 (3). With about 6 big moves a year, a shorter memory discards useful history of crashes and volatile regimes.
+
 ## Workflow diagram
 
 Open [`model_workflow.html`](model_workflow.html) to see a visual diagram of the complete prediction process.
