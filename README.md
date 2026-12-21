@@ -1,11 +1,12 @@
 # S&P 500 Next-Day Predictor
 
-Predicts, using only information available at today's market close, two things about **tomorrow's** S&P 500 (`^GSPC`) session:
+Predicts, using only information available at today's market close, three things about **tomorrow's** S&P 500 (`^GSPC`) session:
 
-1. **Magnitude** — will the close-to-close move be **≥3% in either direction**?
-2. **Direction** — will the close-to-close move be **positive (up)**?
+1. **Magnitude** — will the close-to-close move be **≥3% in either direction**? (headline signal)
+2. **Smaller magnitude** — will it be **≥2% in either direction**? (secondary signal, Logistic Regression only)
+3. **Direction** — will the close-to-close move be **positive (up)**?
 
-Both are backtested walk-forward over ~40 years of daily data (1985-2026) pulled from Yahoo Finance, with no look-ahead bias.
+All are backtested walk-forward over ~40 years of daily data (1985-2026) pulled from Yahoo Finance, with no look-ahead bias.
 
 ## Files
 
@@ -15,6 +16,7 @@ Both are backtested walk-forward over ~40 years of daily data (1985-2026) pulled
 | `vix_data_cache.csv` | Same, for `^VIX` |
 | `sp500_data_cache.csv` | Cached OHLCV download (auto-refreshed when >4 days stale) so reruns skip the network fetch |
 | `backtest_results_target_bigmove_{logreg,rf}.csv` | Per-day out-of-sample predictions for the 3%-move target, one row per trading day 1990-2026 |
+| `backtest_results_target_move2_logreg.csv` | Same, for the 2%-move target |
 | `backtest_results_target_dir_{logreg,rf}.csv` | Same, for the up/down direction target |
 | `model_workflow.html` | Visual diagram of data, features, targets, models, backtesting, and live predictions |
 
@@ -28,14 +30,15 @@ Both are backtested walk-forward over ~40 years of daily data (1985-2026) pulled
 ### Features (known as of day T's close)
 `ret_1/2/5/10` (past returns), `vol_5/10/20` (rolling return volatility), `range_pct` (high-low range), `gap_pct` (overnight gap), `dist_sma20/50` (distance from moving averages), `rsi_14`, `vol_chg` (volume change), and VIX features: `vix`, `vix_chg_1/5`, `vix_vs_sma20`, `vix_minus_rv20` (implied minus realized volatility).
 
-### Targets (both describe day T+1, predicted using only day-T information)
+### Targets (all describe day T+1, predicted using only day-T information)
 - `target_bigmove` = 1 if `|return on T+1| >= 3%` else 0
+- `target_move2` = 1 if `|return on T+1| >= 2%` else 0
 - `target_dir` = 1 if `return on T+1 > 0` else 0
 
 ### Models
-Two classifiers trained per target: `LogisticRegression(class_weight='balanced')` and `RandomForestClassifier(n_estimators=300, max_depth=6, class_weight='balanced', n_jobs=-1)`, both on `StandardScaler`-normalized features.
+Two classifiers trained per target (the 2% target uses Logistic Regression only): `LogisticRegression(class_weight='balanced')` and `RandomForestClassifier(n_estimators=300, max_depth=6, class_weight='balanced', n_jobs=-1)`, both on `StandardScaler`-normalized features.
 
-**Alert threshold.** For the 3% target, Logistic Regression does not use a fixed 0.5 cut-off. `class_weight='balanced'` inflates its probabilities, and at 0.5 it raised about 7x more alerts than there were 3% days. Instead, each training window is split 75/25: the model is fit on the first part and the threshold with the best F1 on the last part is used. Only training data is involved, so there is no look-ahead. Random Forest and the direction target still use 0.5.
+**Alert threshold.** For the 3% and 2% targets, Logistic Regression does not use a fixed 0.5 cut-off. `class_weight='balanced'` inflates its probabilities, and at 0.5 it raised about 7x more alerts than there were 3% days. Instead, each training window is split 75/25: the model is fit on the first part and the threshold with the best F1 on the last part is used. Only training data is involved, so there is no look-ahead. Random Forest and the direction target still use 0.5.
 
 ### Backtest methodology
 Walk-forward / expanding window: refit every 63 trading days (~1 quarter) using only data available up to that point, predict the next quarter, then roll forward. No shuffling, no future information ever enters a training window. This is the same discipline used in [sp500_1pct_predictor.py](sp500_1pct_predictor.py)'s `walk_forward_backtest()`.
@@ -67,6 +70,21 @@ Change from the previous version (no VIX, LogReg at a fixed 0.5), on the same da
 
 The trade-off: far fewer false alarms, but about half of 3% days now go unflagged. The extra realized-volatility features, unweighted LogReg, gradient boosting and a threshold-tuned RF were also tested and did not beat this setup consistently across eras.
 
+### 2% target (LogReg)
+
+A 2% move happens on about 7% of days, nearly three times as often as a 3% move, so the live log can confirm or refute it much sooner. Same features, threshold tuning and walk-forward setup as the 3% model (backtest run 2026-12-21):
+
+| LogReg, 2% target | 1995-2026 | 2015-2026 |
+|---|---:|---:|
+| Days with a 2%+ move | 588 (7.3%) | 176 (5.9%) |
+| Alerts raised | 1,093 | 303 |
+| Precision | 27.3% | 30.0% |
+| Recall | 50.7% | 51.7% |
+| F1 | 35.5% | 38.0% |
+| ROC AUC | 0.842 | 0.860 |
+
+A 1% target was also tested and not adopted: a 1% move happens on about 25% of days, the model alerted on about 40% of days, and its precision (45%) was only 1.8x the base rate.
+
 ### Reading the 3% model honestly
 
 - Moves that come out of a calm, low-VIX market (for example 2026-11-05, -4.4%) are not predictable from these inputs; the model mostly flags turbulent regimes.
@@ -97,7 +115,7 @@ Open [`model_workflow.html`](model_workflow.html) to see a visual diagram of the
 python sp500_1pct_predictor.py
 ```
 
-Prints the full walk-forward backtest for both targets/both models, then a **live prediction** section using today's close (all available labeled history, both models, both targets). Detailed per-day predictions are written to the `backtest_results_*.csv` files.
+Prints the full walk-forward backtest for every target and model, then a **live prediction** section using today's close (all available labeled history). Detailed per-day predictions are written to the `backtest_results_*.csv` files.
 
 ### Requirements
 Python 3.13 (tested on 3.13.5). Install the pinned packages with:

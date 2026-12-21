@@ -1,18 +1,20 @@
 """
-S&P 500 next-day predictor: magnitude ("3% move") and direction (up/down).
+S&P 500 next-day predictor: magnitude ("3% move", "2% move") and direction (up/down).
 
-Two independent binary targets, both defined using only information
+Three independent binary targets, all defined using only information
 available at the close of day T to predict day T+1:
-  - target_bigmove: |next day's close-to-close return| >= 3%
+  - target_bigmove: |next day's close-to-close return| >= 3%  (headline signal)
+  - target_move2  : |next day's close-to-close return| >= 2%  (LogReg only; ~3x more
+                    events than 3%, so live results can be checked much sooner)
   - target_dir    : next day's close-to-close return > 0
 
-Both are backtested walk-forward (expanding window, no look-ahead) over
+All are backtested walk-forward (expanding window, no look-ahead) over
 ~40 years of daily data pulled from Yahoo Finance.
 
 Data source: Yahoo Finance via the `yfinance` package (tickers ^GSPC and ^VIX).
 VIX (implied volatility) history starts in 1990, so feature rows start there.
 
-For the rare 3%-move target, Logistic Regression's alert threshold is tuned
+For the rare 3% and 2% move targets, Logistic Regression's alert threshold is tuned
 inside each training window (see tune_threshold) instead of a fixed 0.5:
 class_weight="balanced" inflates probabilities, and at 0.5 the model raised
 ~7x more alerts than there were 3% days.
@@ -37,6 +39,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score
 
 THRESHOLD = 0.03          # 3% move
+THRESHOLD_2 = 0.02        # 2% move (secondary magnitude target)
 LOOKBACK_YEARS = 40
 MIN_TRAIN_DAYS = 252 * 5  # need 5y of history before first prediction
 STEP = 63                 # refit quarterly (~63 trading days) instead of daily, for speed
@@ -46,10 +49,10 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE_PATH = os.path.join(_HERE, "sp500_data_cache.csv")
 VIX_CACHE_PATH = os.path.join(_HERE, "vix_data_cache.csv")
 TUNE_HOLDOUT_FRAC = 0.25  # last 25% of each training window picks the alert threshold
-TUNED_TARGETS = ("target_bigmove",)
+TUNED_TARGETS = ("target_bigmove", "target_move2")  # rare targets: tune threshold; direction is ~50/50 so 0.5 is fine
 HEALTH_RECENT_DAYS = 252      # "recent" window for the model-health check (~12 months)
 HEALTH_REFERENCE_DAYS = 2520  # compared with the ~10 years before it
-HEALTH_MIN_COUNT = 3          # fewer events/alerts than this in the recent window is too few to judge  # rare target: tune threshold; direction is ~50/50 so 0.5 is fine
+HEALTH_MIN_COUNT = 3          # fewer events/alerts than this in the recent window is too few to judge
 CACHE_MAX_AGE_DAYS = 4    # covers weekends/holidays; re-downloads once the cache is truly stale
 
 
@@ -141,15 +144,16 @@ def build_features(df, vix=None):
     # Targets, both NaN for the most recent row since tomorrow hasn't happened yet.
     next_ret = ret.shift(-1)
     out["target_bigmove"] = (next_ret.abs() >= THRESHOLD).astype(int)
+    out["target_move2"] = (next_ret.abs() >= THRESHOLD_2).astype(int)
     out["target_dir"] = (next_ret > 0).astype(int)
-    for col in ("target_bigmove", "target_dir"):
+    for col in ("target_bigmove", "target_move2", "target_dir"):
         out.loc[next_ret.isna(), col] = np.nan
     out["next_ret"] = next_ret  # kept for diagnostics, not used as a feature
 
     return out
 
 
-TARGET_COLS = ("target_bigmove", "target_dir", "next_ret")
+TARGET_COLS = ("target_bigmove", "target_move2", "target_dir", "next_ret")
 
 
 def split_labeled_and_live(feat):
@@ -327,10 +331,17 @@ TASKS = {
     "target_bigmove": dict(
         label=f"|next-day return| >= {THRESHOLD:.0%}",
         positive_meaning="3%+ move", negative_meaning="no 3% move",
+        models=("logreg", "rf"),
+    ),
+    "target_move2": dict(
+        label=f"|next-day return| >= {THRESHOLD_2:.0%}",
+        positive_meaning="2%+ move", negative_meaning="no 2% move",
+        models=("logreg",),  # RF adds little here and doubles the backtest time
     ),
     "target_dir": dict(
         label="next-day return > 0 (up)",
         positive_meaning="up day", negative_meaning="down day",
+        models=("logreg", "rf"),
     ),
 }
 
@@ -348,7 +359,7 @@ def main():
 
     for target_col, meta in TASKS.items():
         print(f"\n{'#' * 70}\nTARGET: {meta['label']}\n{'#' * 70}")
-        for model_name in ("logreg", "rf"):
+        for model_name in meta["models"]:
             results = walk_forward_backtest(labeled, target_col, model_name=model_name)
             if target_col == "target_bigmove" and model_name == "logreg":
                 health_results = results
@@ -368,7 +379,7 @@ def main():
         as_of = live_row.index[0].date()
         print(f"\n=== Live prediction (as of close on {as_of}) ===")
         for target_col, meta in TASKS.items():
-            for model_name in ("logreg", "rf"):
+            for model_name in meta["models"]:
                 prob, thr = predict_live(labeled, live_row, target_col, model_name=model_name)
                 call = meta["positive_meaning"] if prob >= thr else meta["negative_meaning"]
                 print(f"[{meta['label']:35s}] {model_name:8s}: P({meta['positive_meaning']}) = {prob:.1%}"
