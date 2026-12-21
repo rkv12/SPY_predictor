@@ -130,18 +130,20 @@ On a new machine nothing else is needed: the first run downloads ^GSPC and ^VIX 
 - Random Forest fits use `n_jobs=-1` (all CPU cores) — ~5.5x faster per fit than single-threaded, with **identical predictions** (sklearn derives each tree's random state independently of parallelization).
 - The Yahoo Finance download is cached to `sp500_data_cache.csv` and reused if it's less than 4 days old and covers the requested date range, avoiding a network round-trip on every run.
 
-## Automated daily run (cloud routine)
+## Automated daily run (cloud scheduled task)
 
-A recurring cloud routine reruns the live-prediction logic every US trading day and posts the result to its own claude.ai page (no local machine required):
+A Claude Code cloud scheduled task runs the predictor every US weekday and logs the result in a Claude Doc. No local machine is needed.
 
-- **Routine**: "S&P 500 Daily Prediction" — https://claude.ai/code/routines/trig_01TVdJqsQrSAMi9vyV4H4ZP8
-- **Schedule**: fires twice daily in UTC (20:30 and 21:30) to bracket 4:30pm US Eastern under both EDT and EST. A built-in guard checks the actual New York local time first and only produces a report on the firing that's genuinely ~4:30pm ET — so it self-corrects across the DST boundary with no manual cron update needed.
-- **Notification**: results appear on the routine's claude.ai page; no push/email/Slack alert is wired up.
-- The routine is self-contained (re-implements the same feature/target/model logic above from its prompt) since cloud routines run in an isolated sandbox with no access to this local project folder.
+- **Task**: "SPY daily prediction (7pm ET weekdays)" — https://claude.ai/code/routines/trig_01WYxEWukhdACiJKPf3QTbtG
+- **Schedule**: weekdays at 7:00pm America/New_York (`CRON_TZ=America/New_York 0 19 * * 1-5`), so it stays at 7pm local time across daylight-saving changes.
+- **What it does**: clones this public repo, runs `sp500_1pct_predictor.py` (10-20 minutes), then updates the [SPY daily predictions](https://claude.ai/artifact/PMjWnniP7SXtyw1EdVhpLh) doc. It fills in the actual move for earlier rows, adds one row with the 3%, 2% and direction predictions, and refreshes the Model health section. If Yahoo Finance data is unavailable, it logs a "Run failed" row instead of inventing numbers.
+- **Repo access**: the task runs `git clone` itself instead of attaching the repo, because GitHub is not connected to the Claude account. This works only while the repo is public.
+- **Notification**: none; open the doc after about 7:30pm ET.
+- **Keep in sync**: the task's prompt lists the doc's table columns and the live-prediction lines it reads. Update the prompt whenever either changes.
 
 ## Known limitations
 
 - Single ticker (`^GSPC`), single data source (Yahoo Finance) - no cross-validation against a second vendor.
-- Features are technical/price-based only - no macro, sentiment, or options-market (VIX) inputs.
+- Features are technical/price-based plus VIX - no macro or sentiment inputs.
 - Walk-forward refit cadence is quarterly (63 trading days), not daily, as a speed/accuracy tradeoff.
 - The direction target is included for completeness and comparison, not because it's a usable trading signal (see above).
