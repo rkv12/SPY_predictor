@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>S&amp;P 500 Predictor - How It Works</title>
+  <style>
+    :root { --navy:#13233a; --blue:#2563eb; --cyan:#0891b2; --green:#15803d; --amber:#b45309; --gray:#64748b; --light:#f8fafc; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:Segoe UI,Arial,sans-serif; background:var(--light); color:#172033; }
+    main { max-width:1100px; margin:auto; padding:32px 20px 60px; }
+    h1 { margin:0 0 8px; color:var(--navy); }
+    .subtitle { color:var(--gray); margin-bottom:28px; }
+    .diagram { display:flex; flex-direction:column; align-items:center; gap:14px; }
+    .row { display:flex; justify-content:center; align-items:center; gap:18px; width:100%; flex-wrap:wrap; }
+    .box { min-width:220px; max-width:310px; min-height:92px; padding:16px; border-radius:14px; background:white; border:2px solid #dbe3ef; box-shadow:0 8px 20px rgba(15,23,42,.08); text-align:center; }
+    .box strong { display:block; color:var(--navy); margin-bottom:7px; font-size:16px; }
+    .box span { color:var(--gray); font-size:14px; line-height:1.45; }
+    .source { border-color:#38bdf8; } .feature { border-color:#8b5cf6; } .target { border-color:#f59e0b; }
+    .model { border-color:#2563eb; } .backtest { border-color:#0891b2; } .live { border-color:#15803d; }
+    .arrow { color:#94a3b8; font-size:28px; font-weight:bold; }
+    .vertical { line-height:20px; }
+    .branch { display:grid; grid-template-columns:1fr 42px 1fr; align-items:center; width:min(760px,100%); }
+    .branch .box { max-width:none; }
+    .tag { display:inline-block; margin-top:8px; padding:4px 8px; border-radius:999px; background:#eff6ff; color:#1d4ed8; font-size:12px; }
+    .note { margin-top:26px; display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+    .note div { background:white; border-left:5px solid var(--amber); border-radius:8px; padding:14px 16px; box-shadow:0 4px 12px rgba(15,23,42,.06); }
+    .note strong { color:var(--navy); }
+    @media (max-width:720px) { .branch { grid-template-columns:1fr; } .branch .arrow { transform:rotate(90deg); } .note { grid-template-columns:1fr; } .arrow.row-arrow { transform:rotate(90deg); } }
+  </style>
+</head>
+<body>
+<main>
+  <h1>S&amp;P 500 Predictor - Workflow</h1>
+  <p class="subtitle">A visual overview of the market data, features, targets, models, backtesting, and live forecast.</p>
+
+  <div class="diagram">
+    <div class="box source"><strong>1. Market data</strong><span>Yahoo Finance downloads <b>^GSPC</b> OHLCV and <b>^VIX</b> history, cached in <code>sp500_data_cache.csv</code> and <code>vix_data_cache.csv</code>.</span></div>
+    <div class="arrow vertical">↓</div>
+
+    <div class="box feature"><strong>2. Create known-at-close features</strong><span>Past returns, rolling volatility, trading range, overnight gap, RSI, moving-average distance, volume change, plus VIX level, VIX changes, and implied minus realized volatility.</span></div>
+    <div class="arrow vertical">↓</div>
+
+    <div class="row">
+      <div class="box target"><strong>3A. 3% move (headline)</strong><span>Tomorrow’s absolute close-to-close return is <b>≥ 3%</b>? Happens on about 2.5% of days.</span><div class="tag">Target: 1 = 3%+ move</div></div>
+      <div class="box target"><strong>3B. 2% move (secondary)</strong><span>Tomorrow’s absolute close-to-close return is <b>≥ 2%</b>? Happens on about 7% of days.</span><div class="tag">Target: 1 = 2%+ move</div></div>
+      <div class="box target"><strong>3C. Direction</strong><span>Tomorrow’s close-to-close return is <b>positive</b>? Context only: no proven edge.</span><div class="tag">Target: 1 = up day</div></div>
+    </div>
+
+    <div class="arrow vertical">↓</div>
+
+    <div class="row">
+      <div class="box model"><strong>Logistic Regression</strong><span>Main model, used for all three targets. For the 3% and 2% targets its alert threshold is tuned on the last 25% of each training window, not fixed at 50%.</span></div>
+      <div class="box model"><strong>Random Forest</strong><span>Combines 300 decision trees and averages them. Second opinion for the 3% and direction targets, at a 50% threshold.</span></div>
+    </div>
+
+    <div class="arrow vertical">↓</div>
+
+    <div class="box backtest"><strong>4. Leakage-free walk-forward backtest</strong><span>Train on older data, test the next 63 trading days, then refit and move forward. Features never use tomorrow’s return.</span></div>
+
+    <div class="arrow vertical">↓</div>
+
+    <div class="branch">
+      <div class="box live"><strong>5A. Historical evaluation</strong><span>Save probabilities and predictions to the five <code>backtest_results_*.csv</code> files, then run the model health check: the 3% model’s last 12 months against the 10 years before (OK or CHECK).</span></div>
+      <div class="arrow">→</div>
+      <div class="box live"><strong>5B. Live forecast</strong><span>Train on all labeled history, then score the next trading day. The scheduled task writes the result to the SPY daily predictions log.</span></div>
+    </div>
+  </div>
+
+  <section class="note">
+    <div><strong>Output meanings</strong><br>Each line shows a score and an alert threshold; the call is “alert” only when the score reaches the threshold. Magnitude scores are inflated by class weighting, so they are not real-world odds: compare them with the threshold, not with 50%.</div>
+    <div><strong>Important limitation</strong><br>Daily direction is close to a coin flip, and moves out of a calm, low-VIX market usually get no alert. A model output is not a guarantee and should not by itself be used for investment decisions.</div>
+  </section>
+</main>
+</body>
+</html>
