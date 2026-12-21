@@ -12,18 +12,21 @@ Both are backtested walk-forward over ~40 years of daily data (1985-2026) pulled
 | File | Purpose |
 |---|---|
 | `sp500_1pct_predictor.py` | Main script: downloads data, builds features, backtests both targets, prints today's live prediction |
+| `vix_data_cache.csv` | Same, for `^VIX` |
 | `sp500_data_cache.csv` | Cached OHLCV download (auto-refreshed when >4 days stale) so reruns skip the network fetch |
 | `backtest_results_target_bigmove_{logreg,rf}.csv` | Per-day out-of-sample predictions for the 3%-move target, one row per trading day 1990-2026 |
 | `backtest_results_target_dir_{logreg,rf}.csv` | Same, for the up/down direction target |
+| `model_workflow.html` | Visual diagram of data, features, targets, models, backtesting, and live predictions |
 
 ## How it works
 
 ### Data
-- Source: Yahoo Finance via the `yfinance` package, ticker `^GSPC`, `auto_adjust=True`.
+- Source: Yahoo Finance via the `yfinance` package, tickers `^GSPC` and `^VIX`, `auto_adjust=True`.
+- VIX history starts in 1990, so training rows start in 1990 and the first backtest prediction is in 1995.
 - ~40 years of daily OHLCV (1985-07 to present), cached locally to avoid re-downloading on every run.
 
 ### Features (known as of day T's close)
-`ret_1/2/5/10` (past returns), `vol_5/10/20` (rolling return volatility), `range_pct` (high-low range), `gap_pct` (overnight gap), `dist_sma20/50` (distance from moving averages), `rsi_14`, `vol_chg` (volume change).
+`ret_1/2/5/10` (past returns), `vol_5/10/20` (rolling return volatility), `range_pct` (high-low range), `gap_pct` (overnight gap), `dist_sma20/50` (distance from moving averages), `rsi_14`, `vol_chg` (volume change), and VIX features: `vix`, `vix_chg_1/5`, `vix_vs_sma20`, `vix_minus_rv20` (implied minus realized volatility).
 
 ### Targets (both describe day T+1, predicted using only day-T information)
 - `target_bigmove` = 1 if `|return on T+1| >= 3%` else 0
@@ -32,19 +35,50 @@ Both are backtested walk-forward over ~40 years of daily data (1985-2026) pulled
 ### Models
 Two classifiers trained per target: `LogisticRegression(class_weight='balanced')` and `RandomForestClassifier(n_estimators=300, max_depth=6, class_weight='balanced', n_jobs=-1)`, both on `StandardScaler`-normalized features.
 
+**Alert threshold.** For the 3% target, Logistic Regression does not use a fixed 0.5 cut-off. `class_weight='balanced'` inflates its probabilities, and at 0.5 it raised about 7x more alerts than there were 3% days. Instead, each training window is split 75/25: the model is fit on the first part and the threshold with the best F1 on the last part is used. Only training data is involved, so there is no look-ahead. Random Forest and the direction target still use 0.5.
+
 ### Backtest methodology
 Walk-forward / expanding window: refit every 63 trading days (~1 quarter) using only data available up to that point, predict the next quarter, then roll forward. No shuffling, no future information ever enters a training window. This is the same discipline used in [sp500_1pct_predictor.py](sp500_1pct_predictor.py)'s `walk_forward_backtest()`.
 
 ## Backtested results
 
-The previous published table describes the original 1% target and is not valid for this 3% configuration. Rerun `sp500_1pct_predictor.py` to generate fresh walk-forward metrics and detailed CSV files.
+After each run, the script prints fresh walk-forward metrics through the latest cached data and saves predictions to the `backtest_results_*.csv` files. Published metrics should therefore be regenerated rather than copied from an earlier threshold or date range.
+
+Latest full run (predictions 1995-01-23 to 2026-12-17, 8,029 days, 3%+ moves on 2.49% of days):
+
+| 3% target | LogReg | RF |
+|---|---:|---:|
+| Alerts raised | 436 | 456 |
+| Precision | 19.5% | 21.1% |
+| Recall | 42.5% | 48.0% |
+| F1 | 26.7% | 29.3% |
+| ROC AUC | 0.874 | 0.882 |
+| Accuracy | 94.2% | 94.2% |
+| Naive baseline (always "no 3% move") | 97.5% | 97.5% |
+
+Change from the previous version (no VIX, LogReg at a fixed 0.5), on the same dates:
+
+| LogReg, 3% target | Before | After |
+|---|---:|---:|
+| 1995-2026 alerts / precision / recall / F1 | 1,534 / 10.2% / 78.5% / 18.1% | 436 / 19.5% / 42.5% / 26.7% |
+| 2015-2026 alerts / precision / recall / F1 | 415 / 10.1% / 70.0% / 17.7% | 58 / 43.1% / 41.7% / 42.4% |
+| 2015-2026 ROC AUC | 0.871 | 0.892 |
+| 1995-2026 ROC AUC | 0.893 | 0.874 (loses 1985-89 training data, including the 1987 crash) |
+
+The trade-off: far fewer false alarms, but about half of 3% days now go unflagged. The extra realized-volatility features, unweighted LogReg, gradient boosting and a threshold-tuned RF were also tested and did not beat this setup consistently across eras.
 
 ### Reading the 3% model honestly
 
-- The magnitude target is now `|next-day return| >= 3%`; the existing 1% performance metrics, baseline rates, and recall figures should not be reused.
-- The 3% event is rarer, so overall accuracy may look high simply because the model predicts no 3% move frequently. Compare against the majority-class baseline and inspect precision, recall, F1, and ROC AUC.
-- **The direction model has no real skill.** AUC near 0.52 is barely different from 0.50 (pure noise), and accuracy should be compared against always predicting up. **Do not treat the direction output as a trading signal.**
-- If you ever see a daily-direction model claiming >80-90% out-of-sample accuracy, treat it as a red flag for data leakage or an evaluation bug, not a discovered edge.
+- Moves that come out of a calm, low-VIX market (for example 2026-11-05, -4.4%) are not predictable from these inputs; the model mostly flags turbulent regimes.
+- A 3% event is rare. High accuracy mainly reflects correctly predicting that no 3% move occurred.
+- Compare precision, recall, F1, and ROC AUC with the naive majority baseline; do not rely on accuracy alone.
+- The 3% Logistic Regression AUC of 0.889 is promising in the historical backtest, but should be validated over additional unseen periods before use as a trading signal.
+- The direction model has no demonstrated reliable edge. AUC near 0.50 means it is close to guessing.
+- A daily-direction claim above 80–90% should be treated as suspicious because it is likely data leakage or an evaluation bug.
+
+## Workflow diagram
+
+Open [`model_workflow.html`](model_workflow.html) to see a visual diagram of the complete prediction process.
 
 ## Running it
 

@@ -9,7 +9,13 @@ available at the close of day T to predict day T+1:
 Both are backtested walk-forward (expanding window, no look-ahead) over
 ~40 years of daily data pulled from Yahoo Finance.
 
-Data source: Yahoo Finance via the `yfinance` package (ticker ^GSPC).
+Data source: Yahoo Finance via the `yfinance` package (tickers ^GSPC and ^VIX).
+VIX (implied volatility) history starts in 1990, so feature rows start there.
+
+For the rare 3%-move target, Logistic Regression's alert threshold is tuned
+inside each training window (see tune_threshold) instead of a fixed 0.5:
+class_weight="balanced" inflates probabilities, and at 0.5 the model raised
+~7x more alerts than there were 3% days.
 
 IMPORTANT on accuracy expectations for target_dir: daily direction of a
 major equity index is close to a random walk. Honest out-of-sample
@@ -36,7 +42,11 @@ MIN_TRAIN_DAYS = 252 * 5  # need 5y of history before first prediction
 STEP = 63                 # refit quarterly (~63 trading days) instead of daily, for speed
 RF_N_JOBS = -1            # use all CPU cores for Random Forest (deterministic, doesn't affect predictions)
 
-CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sp500_data_cache.csv")
+_HERE = os.path.dirname(os.path.abspath(__file__))
+CACHE_PATH = os.path.join(_HERE, "sp500_data_cache.csv")
+VIX_CACHE_PATH = os.path.join(_HERE, "vix_data_cache.csv")
+TUNE_HOLDOUT_FRAC = 0.25  # last 25% of each training window picks the alert threshold
+TUNED_TARGETS = ("target_bigmove",)  # rare target: tune threshold; direction is ~50/50 so 0.5 is fine
 CACHE_MAX_AGE_DAYS = 4    # covers weekends/holidays; re-downloads once the cache is truly stale
 
 
@@ -47,7 +57,7 @@ def _make_rf(random_state=42):
     )
 
 
-def download_data(years=LOOKBACK_YEARS, cache_path=CACHE_PATH):
+def download_data(years=LOOKBACK_YEARS, cache_path=CACHE_PATH, ticker="^GSPC"):
     end = pd.Timestamp.today().normalize()
     start = end - pd.DateOffset(years=years + 1)  # +1 buffer for feature warmup
 
@@ -57,12 +67,13 @@ def download_data(years=LOOKBACK_YEARS, cache_path=CACHE_PATH):
             cached = pd.read_csv(cache_path, index_col=0, parse_dates=True)
         except Exception:
             cached = None
-        if cached is not None and (cached.empty or cached.index.min() > start):
+        # VIX only exists from 1990, so allow its cache to start up to ~5 years after `start`.
+        if cached is not None and (cached.empty or cached.index.min() > start + pd.DateOffset(years=6)):
             cached = None  # doesn't cover the needed range -> full download
 
     def _fetch(s):
         # yfinance's `end` is exclusive, so pass tomorrow's date to include today's own close.
-        d = yf.download("^GSPC", start=s.date(), end=(end + pd.Timedelta(days=1)).date(),
+        d = yf.download(ticker, start=s.date(), end=(end + pd.Timedelta(days=1)).date(),
                         auto_adjust=True, progress=False)
         if isinstance(d.columns, pd.MultiIndex):
             d.columns = d.columns.get_level_values(0)
@@ -78,12 +89,13 @@ def download_data(years=LOOKBACK_YEARS, cache_path=CACHE_PATH):
     else:
         df = _fetch(start)
         if df.empty:
-            raise RuntimeError("No data returned from Yahoo Finance for ^GSPC")
+            raise RuntimeError(f"No data returned from Yahoo Finance for {ticker}")
     df.to_csv(cache_path)
     return df
 
 
-def build_features(df):
+def build_features(df, vix=None):
+    """`vix`: optional ^VIX OHLC frame; its features are added when given."""
     out = pd.DataFrame(index=df.index)
     ret = df["Close"].pct_change()
 
@@ -114,6 +126,15 @@ def build_features(df):
     vol_chg = df["Volume"].pct_change()
     out["vol_chg"] = vol_chg.replace([np.inf, -np.inf], np.nan)
 
+    if vix is not None:
+        # Implied volatility: the market's own forecast of upcoming variance.
+        v = vix["Close"].reindex(df.index).ffill(limit=3)
+        out["vix"] = v
+        out["vix_chg_1"] = v.pct_change()
+        out["vix_chg_5"] = v.pct_change(5)
+        out["vix_vs_sma20"] = v / v.rolling(20).mean() - 1
+        out["vix_minus_rv20"] = v / 100 / np.sqrt(252) - out["vol_20"]  # implied minus realized, daily units
+
     # Targets, both NaN for the most recent row since tomorrow hasn't happened yet.
     next_ret = ret.shift(-1)
     out["target_bigmove"] = (next_ret.abs() >= THRESHOLD).astype(int)
@@ -136,22 +157,48 @@ def split_labeled_and_live(feat):
     return labeled, live_row
 
 
+def _make_model(model_name):
+    if model_name == "logreg":
+        return LogisticRegression(max_iter=2000, class_weight="balanced")
+    if model_name == "rf":
+        return _make_rf()
+    raise ValueError(model_name)
+
+
+def _fit_predict(model_name, X_train, y_train, X_test):
+    scaler = StandardScaler()
+    clf = _make_model(model_name).fit(scaler.fit_transform(X_train), y_train)
+    return clf.predict_proba(scaler.transform(X_test))[:, 1]
+
+
+def uses_tuned_threshold(target_col, model_name):
+    # RF is left at 0.5: tuning doubles its fits and the full backtest would take ~45 min.
+    return target_col in TUNED_TARGETS and model_name == "logreg"
+
+
+def tune_threshold(model_name, X_train, y_train, default=0.5):
+    """Pick the F1-maximising alert threshold using only training data.
+
+    Fit on the first 75% of the training window, score the last 25%, and choose
+    the probability cut-off with the best F1 there. Nothing after the training
+    window is touched, so the backtest stays free of look-ahead.
+    """
+    k = int(len(X_train) * (1 - TUNE_HOLDOUT_FRAC))
+    if y_train[k:].sum() < 3:
+        return default  # too few events in the holdout to tune on
+    p = _fit_predict(model_name, X_train[:k], y_train[:k], X_train[k:])
+    grid = np.quantile(p, np.linspace(0.5, 0.995, 100))
+    f1s = [f1_score(y_train[k:], p >= t, zero_division=0) for t in grid]
+    return float(grid[int(np.argmax(f1s))])
+
+
 def predict_live(labeled, live_row, target_col, model_name="rf"):
+    """Return (probability, alert threshold) for the live row."""
     feature_cols = [c for c in labeled.columns if c not in TARGET_COLS]
     X_train, y_train = labeled[feature_cols].values, labeled[target_col].values
-
-    scaler = StandardScaler()
-    X_train_s = scaler.fit_transform(X_train)
-
-    if model_name == "logreg":
-        clf = LogisticRegression(max_iter=1000, class_weight="balanced")
-    else:
-        clf = _make_rf()
-
-    clf.fit(X_train_s, y_train)
-    X_live_s = scaler.transform(live_row[feature_cols].values)
-    prob = clf.predict_proba(X_live_s)[0, 1]
-    return prob
+    prob = _fit_predict(model_name, X_train, y_train, live_row[feature_cols].values)[0]
+    thr = tune_threshold(model_name, X_train, y_train) if uses_tuned_threshold(target_col, model_name) else 0.5
+    return prob, thr
 
 
 def walk_forward_backtest(feat, target_col, model_name="logreg"):
@@ -160,36 +207,30 @@ def walk_forward_backtest(feat, target_col, model_name="logreg"):
     y = feat[target_col].values
     dates = feat.index
 
-    preds, probs, actuals, pred_dates = [], [], [], []
+    tune = uses_tuned_threshold(target_col, model_name)
+
+    preds, probs, actuals, pred_dates, thresholds = [], [], [], [], []
 
     n = len(feat)
     i = MIN_TRAIN_DAYS
+    thr = 0.5
     while i < n:
         train_end = i
         test_end = min(i + STEP, n)
 
         X_train, y_train = X[:train_end], y[:train_end]
-        X_test, y_test = X[train_end:test_end], y[train_end:test_end]
+        y_test = y[train_end:test_end]
 
-        scaler = StandardScaler()
-        X_train_s = scaler.fit_transform(X_train)
-        X_test_s = scaler.transform(X_test)
-
-        if model_name == "logreg":
-            clf = LogisticRegression(max_iter=1000, class_weight="balanced")
-        elif model_name == "rf":
-            clf = _make_rf()
-        else:
-            raise ValueError(model_name)
-
-        clf.fit(X_train_s, y_train)
-        p = clf.predict_proba(X_test_s)[:, 1]
-        pred = (p >= 0.5).astype(int)
+        p = _fit_predict(model_name, X_train, y_train, X[train_end:test_end])
+        if tune:
+            thr = tune_threshold(model_name, X_train, y_train, default=thr)
+        pred = (p >= thr).astype(int)
 
         preds.extend(pred)
         probs.extend(p)
         actuals.extend(y_test)
         pred_dates.extend(dates[train_end:test_end])
+        thresholds.extend([thr] * len(p))
 
         i += STEP
 
@@ -198,6 +239,7 @@ def walk_forward_backtest(feat, target_col, model_name="logreg"):
         "prob_positive": probs,
         "predicted": preds,
         "actual": actuals,
+        "threshold": thresholds,
     }).set_index("date")
     return results
 
@@ -246,8 +288,10 @@ def main():
     print("Downloading ^GSPC data from Yahoo Finance...")
     df = download_data()
     print(f"Downloaded {len(df):,} rows, {df.index.min().date()} -> {df.index.max().date()}")
+    vix = download_data(cache_path=VIX_CACHE_PATH, ticker="^VIX")
+    print(f"Downloaded {len(vix):,} VIX rows, {vix.index.min().date()} -> {vix.index.max().date()}")
 
-    feat = build_features(df)
+    feat = build_features(df, vix)
     labeled, live_row = split_labeled_and_live(feat)
     print(f"Labeled feature rows (used for training/backtest): {len(labeled):,}")
 
@@ -270,8 +314,10 @@ def main():
         print(f"\n=== Live prediction (as of close on {as_of}) ===")
         for target_col, meta in TASKS.items():
             for model_name in ("logreg", "rf"):
-                prob = predict_live(labeled, live_row, target_col, model_name=model_name)
-                print(f"[{meta['label']:35s}] {model_name:8s}: P({meta['positive_meaning']}) = {prob:.1%}")
+                prob, thr = predict_live(labeled, live_row, target_col, model_name=model_name)
+                call = meta["positive_meaning"] if prob >= thr else meta["negative_meaning"]
+                print(f"[{meta['label']:35s}] {model_name:8s}: P({meta['positive_meaning']}) = {prob:.1%}"
+                      f"  (alert threshold {thr:.1%}) -> {call}")
     else:
         print("\nLive prediction skipped: latest row has missing feature values (holiday/data lag).")
 

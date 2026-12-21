@@ -2,3 +2,4 @@
 # Rerun sp500_1pct_predictor.py to recreate these.
 sp500_data_cache.csv
 backtest_results_*.csv
+vix_data_cache.csv
