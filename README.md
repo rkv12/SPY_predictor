@@ -89,7 +89,13 @@ python sp500_1pct_predictor.py
 Prints the full walk-forward backtest for both targets/both models, then a **live prediction** section using today's close (all available labeled history, both models, both targets). Detailed per-day predictions are written to the `backtest_results_*.csv` files.
 
 ### Requirements
-`yfinance`, `pandas`, `numpy`, `scikit-learn` (all standard `pip install`).
+Python 3.13 (tested on 3.13.5). Install the pinned packages with:
+
+```
+pip install -r requirements.txt
+```
+
+On a new machine nothing else is needed: the first run downloads ^GSPC and ^VIX history from Yahoo Finance and rebuilds the caches, models and thresholds.
 
 ### Performance notes
 - Random Forest fits use `n_jobs=-1` (all CPU cores) — ~5.5x faster per fit than single-threaded, with **identical predictions** (sklearn derives each tree's random state independently of parallelization).
